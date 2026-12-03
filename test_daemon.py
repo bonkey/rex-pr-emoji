@@ -32,6 +32,7 @@
 
 import json
 import os
+import plistlib
 import shutil
 import stat
 import subprocess
@@ -2051,6 +2052,24 @@ class CommandLine(RexWorld):
         self.given_github("lookup.json")
         self.assertEqual(self.run_daemon(["--once"]), (0, ""))
         self.assertEqual(self.published(), [("session:a", "pr", "✅")])
+
+
+PLIST = os.path.join(HERE, "launchd", "dev.bauke.rex-pr-emoji.plist")
+
+
+class LaunchAgent(unittest.TestCase):
+    def test_launchd_starts_the_loop_and_keeps_it_alive(self):
+        with open(PLIST, "rb") as handle:
+            job = plistlib.load(handle)
+        self.assertEqual(
+            (job["Label"], job["RunAtLoad"], job["KeepAlive"], job["ProgramArguments"]),
+            ("dev.bauke.rex-pr-emoji", True, True, ["@PYTHON@", "@REPO@/daemon.py"]),
+        )
+
+    @unittest.skipUnless(shutil.which("plutil"), "plutil is macOS-only")
+    def test_plutil_accepts_the_plist(self):
+        done = subprocess.run(["plutil", "-lint", PLIST], stdout=subprocess.PIPE)
+        self.assertEqual(done.returncode, 0, done.stdout)
 
 
 def host_lua():
