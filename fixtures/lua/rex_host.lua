@@ -5,7 +5,15 @@
 --
 -- The scenario names the session labels Rex shows ("labels"), an error for
 -- set_label to answer with ("set_label_error"), the script's arguments
--- ("args") and, in module mode, the arguments of update ("update").
+-- ("args"), the clock os.time reads ("now") and, in module mode, the
+-- arguments of update ("update").
+--
+-- In module mode "updates" instead lists several updates to run interleaved,
+-- each in its own coroutine: one runs until it reads a session view or sleeps,
+-- then the next takes a turn, round and round until all are done. Their
+-- outcomes come back in "results", in the order given.
+--
+-- `sleep` passed to rex.exec returns at once, so a wait costs no time.
 --
 -- In plugin mode <file.lua> is the directory the plugin is installed in, the
 -- way package.path finds it: the scenario names the module ("module"), the
@@ -39,6 +47,19 @@ local function execute(argv)
   return ok == true or ok == 0
 end
 
+if scenario.now then
+  os.time = function()
+    return scenario.now
+  end
+end
+
+-- Hands the turn to the next interleaved update, if this is one.
+local function pause()
+  if coroutine.isyieldable() then
+    coroutine.yield()
+  end
+end
+
 rex = {
   args = scenario.args,
   json = { encode = json.encode, decode = json.decode },
@@ -53,6 +74,10 @@ rex = {
     end,
   }, {
     __call = function(_, argv)
+      if argv[1] == "sleep" then
+        pause()
+        return { ok = true, stdout = "", stderr = "" }
+      end
       return { ok = execute(argv), stdout = "", stderr = "" }
     end,
   }),
@@ -61,6 +86,7 @@ rex = {
   end,
   session = {
     view = function(options)
+      pause()
       local label = labels[options.session_id]
       if label == nil then
         return nil, "session not found"
@@ -87,9 +113,40 @@ local function registered(name)
   error("no action " .. name, 0)
 end
 
-local ok, result, err
+-- Runs every update in its own coroutine, a turn each until all are done.
+local function interleave(update, updates)
+  local runs, results = {}, {}
+  for i, arguments in ipairs(updates) do
+    runs[i] = coroutine.create(function()
+      return update(arguments[1], arguments[2], arguments[3])
+    end)
+    results[i] = {}
+  end
+  local running = #runs
+  while running > 0 do
+    for i, run in ipairs(runs) do
+      if coroutine.status(run) == "suspended" then
+        local ok, result, err = coroutine.resume(run)
+        if not ok then
+          result, err = nil, result
+        end
+        if coroutine.status(run) == "dead" then
+          results[i] = { result = result, error = err }
+          running = running - 1
+        end
+      end
+    end
+  end
+  return results
+end
+
+local ok, result, err, results
 local runs = {}
-if mode == "module" then
+if mode == "module" and scenario.updates then
+  local module = dofile(path)
+  results = interleave(module.update, scenario.updates)
+  ok = true
+elseif mode == "module" then
   local module = dofile(path)
   local update = scenario.update
   ok, result, err = pcall(module.update, update[1], update[2], update[3])
@@ -119,6 +176,7 @@ end
 print(json.encode({
   result = result,
   error = err,
+  results = results,
   calls = calls,
   labels = labels,
   actions = registrations,
