@@ -388,7 +388,9 @@ Both sorts read `states.json`, which every cycle rewrites with the state of each
 name — the glyph in the label cannot be read back, since 🆗 borrows ⚠️ or ✅ under `unstable`
 and each icon set draws every state differently. They ask GitHub nothing and change no label,
 so a sort orders by what the labels show; run `python3 daemon.py --once` first when that is
-older than you like. A move Rex refuses stops the sort there.
+older than you like. A move Rex refuses stops the sort there. A sort appends what it did, or
+why it stopped, to `~/.local/state/rex/rex-pr-emoji/daemon.log`, and one sort runs at a time: a
+second one waits for the first to finish, then lists the sessions afresh.
 
 ## How it polls
 

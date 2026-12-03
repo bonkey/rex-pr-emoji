@@ -17,6 +17,8 @@
 # that cannot reach Rex changes nothing and the next one tries again, inside
 # the same process.
 
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -43,6 +45,10 @@ CONFIG = os.path.join(
 )
 SETUP_OPTIONS = os.path.join(STATE, "setup-options.json")
 STATES = os.path.join(STATE, "states.json")
+# Where the sorts log: an action starts them detached with stderr discarded.
+DAEMON_LOG = os.path.join(STATE, "daemon.log")
+# The lock that lets one sort move sessions at a time.
+SORT_LOCK = os.path.join(STATE, "sort.lock")
 # The shared label files label.lua keeps, one per session.
 LABELS = base_dir("XDG_STATE_HOME", "~/.local/state", "rex", "labels")
 # The label slots that put a glyph in front of the base, in label.lua's order.
@@ -1236,10 +1242,48 @@ def move_plan(order, wanted):
     return plan
 
 
+@contextlib.contextmanager
+def sort_lock(what):
+    """Hold the exclusive lock on SORT_LOCK, waiting for a sort that holds it
+    to finish. A sort that cannot open the lock file runs unlocked."""
+    try:
+        handle = open(SORT_LOCK, "a")
+    except OSError as exc:
+        log("sort by %s: no lock, sorting anyway: %s" % (what, exc))
+        yield
+        return
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("sort by %s: waiting for another sort" % what)
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def log_to_daemon_log():
+    """Point stderr, log lines and tracebacks alike, at the end of DAEMON_LOG;
+    keep the stderr there is when it cannot be opened."""
+    try:
+        target = os.open(DAEMON_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    except OSError as exc:
+        log("cannot open %s: %s" % (DAEMON_LOG, exc))
+        return
+    sys.stderr.flush()
+    os.dup2(target, sys.stderr.fileno())
+    os.close(target)
+
+
 def sort_sessions(what):
-    """Order Rex's sessions by state (`what` = "state") or by name. Reads the
-    states file and Rex's session list; changes no label and asks no GitHub.
-    False when Rex cannot list the sessions or refuses a move."""
+    """Order Rex's sessions by state (`what` = "state") or by name, one sort at
+    a time: a sort that overlaps another waits for it, then lists the sessions
+    afresh. Reads the states file and Rex's session list; changes no label and
+    asks no GitHub. False when Rex cannot list the sessions or refuses a move."""
+    with sort_lock(what):
+        return sort_unlocked(what)
+
+
+def sort_unlocked(what):
     try:
         sessions = rex_session.list_sessions()
     except RexUnavailable as exc:
@@ -1275,6 +1319,7 @@ def main(argv):
     if command in ("--sort", "--sort-name"):
         # The sort reads the last cycle's states file and Rex's own list;
         # it needs no gh and makes no request to GitHub.
+        log_to_daemon_log()
         return 0 if sort_sessions("state" if command == "--sort" else "name") else 1
 
     if not shutil.which("gh"):

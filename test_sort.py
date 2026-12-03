@@ -11,10 +11,12 @@
 # API mocked by fixtures/lua/rex_host.lua, whose rex.exec.start runs the sort
 # to the end, so a palette action is followed all the way to the moves.
 
+import fcntl
 import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 
 import daemon
@@ -168,10 +170,6 @@ class SortWorld(RexWorld):
         """The Rex subcommand of every call, as `session ls` or `session move`."""
         return [" ".join(argv[1:3]) for argv in self.calls()]
 
-
-class SortEndToEnd(SortWorld):
-    """`--sort` and `--sort-name` run the way the action starts them."""
-
     def run_daemon(self, args, env=None):
         done = subprocess.run(
             [sys.executable, SCRIPT] + args,
@@ -181,6 +179,20 @@ class SortEndToEnd(SortWorld):
             timeout=60,
         )
         return done.returncode, done.stderr.decode("utf-8", "replace")
+
+    def daemon_log(self):
+        try:
+            with open(self.path("daemon.log"), encoding="utf-8") as handle:
+                return handle.read()
+        except OSError:
+            return ""
+
+    def path(self, name):
+        return os.path.join(self.state, "rex-pr-emoji", name)
+
+
+class SortEndToEnd(SortWorld):
+    """`--sort` and `--sort-name` run the way the action starts them."""
 
     def test_a_sort_puts_the_mergeable_session_first_and_the_unknown_one_last(self):
         code, _ = self.run_daemon(["--sort"])
@@ -230,15 +242,88 @@ class SortEndToEnd(SortWorld):
 
     def test_a_rejected_move_fails_the_sort(self):
         self.given(move_rejects=["session:c"])
-        code, err = self.run_daemon(["--sort"])
+        code, _ = self.run_daemon(["--sort"])
         self.assertEqual(code, 1)
-        self.assertIn("stopped after 0 of 1 moves", err)
+        self.assertIn("stopped after 0 of 1 moves", self.daemon_log())
         self.assertEqual(self.order(), ["session:a", "session:b", "session:c", "session:d"])
 
     def test_a_sort_while_rex_is_down_fails(self):
         self.given(down=True)
         code, _ = self.run_daemon(["--sort"])
         self.assertEqual(code, 1)
+
+    def test_a_sort_that_fails_says_why_in_the_daemon_log(self):
+        self.given(down=True)
+        for command, line in [
+            ("--sort", "pr-emoji: sort by state: "),
+            ("--sort-name", "pr-emoji: sort by name: "),
+        ]:
+            with self.subTest(command):
+                self.run_daemon([command])
+                self.assertIn(line, self.daemon_log())
+
+    def test_a_sort_appends_to_the_daemon_log(self):
+        with open(self.path("daemon.log"), "w", encoding="utf-8") as handle:
+            handle.write("2026-12-01 10:00:00 pr-emoji: an earlier cycle\n")
+        self.run_daemon(["--sort"])
+        self.assertEqual(
+            self.daemon_log().splitlines()[0],
+            "2026-12-01 10:00:00 pr-emoji: an earlier cycle",
+        )
+        self.assertIn("pr-emoji: sort by state: 1 moves", self.daemon_log())
+
+
+class SortLock(SortWorld):
+    """One sort at a time: a sort waits for the one before it to finish, then
+    lists the sessions afresh."""
+
+    def hold_the_sort_lock(self):
+        handle = open(self.path("sort.lock"), "a")
+        self.addCleanup(handle.close)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        return handle
+
+    def start_daemon(self, args):
+        started = subprocess.Popen(
+            [sys.executable, SCRIPT] + args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=self.environment(),
+        )
+        self.addCleanup(started.wait, 60)
+        self.addCleanup(started.kill)
+        return started
+
+    def wait_for_log(self, text, times=1):
+        deadline = time.monotonic() + 30
+        while self.daemon_log().count(text) < times and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.daemon_log().count(text), times)
+
+    def test_a_sort_waits_for_the_lock_before_it_asks_rex(self):
+        held = self.hold_the_sort_lock()
+        started = self.start_daemon(["--sort"])
+        self.wait_for_log("sort by state: waiting for another sort")
+        self.assertEqual(self.calls(), [])
+        held.close()
+        self.assertEqual(started.wait(60), 0)
+        self.assertEqual(self.order(), ["session:c", "session:a", "session:b", "session:d"])
+
+    def test_two_overlapping_sorts_end_in_the_right_order(self):
+        held = self.hold_the_sort_lock()
+        first = self.start_daemon(["--sort"])
+        second = self.start_daemon(["--sort"])
+        self.wait_for_log("sort by state: waiting for another sort", times=2)
+        held.close()
+        self.assertEqual([first.wait(60), second.wait(60)], [0, 0])
+        self.assertEqual(self.order(), ["session:c", "session:a", "session:b", "session:d"])
+        self.assertEqual(self.commands(), ["session ls", "session move", "session ls"])
+
+    def test_a_sort_after_a_sort_starts_from_the_order_it_left(self):
+        self.run_daemon(["--sort"])
+        code, _ = self.run_daemon(["--sort-name"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.order(), ["session:d", "session:b", "session:c", "session:a"])
 
 
 @unittest.skipUnless(LUA, "needs a host Lua 5.3+ interpreter: install lua, or set LUA")
