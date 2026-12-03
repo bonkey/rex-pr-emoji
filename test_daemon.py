@@ -1462,6 +1462,20 @@ class Config(unittest.TestCase):
         )
         self.assertEqual((settings.interval, settings.icons), (120, daemon.DEFAULT_ICONS))
 
+    def test_an_icons_value_that_is_not_a_name_keeps_the_default_set(self):
+        # A list or table cannot name an icon set, and must not stop the other
+        # settings from applying.
+        cases = [
+            ("list", {"icons": [], "refreshIntervalSeconds": 90}),
+            ("table", {"icons": {}, "refreshIntervalSeconds": 90}),
+        ]
+        for name, values in cases:
+            with self.subTest(name):
+                settings = daemon.Settings(values)
+                self.assertEqual(
+                    (settings.interval, settings.icons), (90, daemon.DEFAULT_ICONS)
+                )
+
     def test_every_unstable_value(self):
         # The setting resolves into the table, so nothing downstream has to
         # know that UNSTABLE is configurable.
@@ -1932,6 +1946,13 @@ class SettingsLoading(RexWorld):
                 ]
             ],
         )
+
+    def test_setup_options_with_an_icons_list_still_apply_the_interval(self):
+        self.given_setup_options({"icons": [], "refreshIntervalSeconds": 90})
+
+        settings = daemon.load_settings(None)
+
+        self.assertEqual((settings.interval, settings.icons), (90, daemon.DEFAULT_ICONS))
 
     def test_a_config_rex_cannot_load_keeps_the_current_settings(self):
         with open(daemon.CONFIG, "w", encoding="utf-8") as handle:

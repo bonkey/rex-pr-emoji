@@ -200,8 +200,9 @@ def read_config(values):
             interval = MIN_INTERVAL
     if values.get("unstable") in ("ok", "pass", "warn"):
         unstable = values["unstable"]
-    if values.get("icons") in ICON_SETS:
-        icons = values["icons"]
+    found = values.get("icons")
+    if isinstance(found, str) and found in ICON_SETS:
+        icons = found
     return interval, icon_set(icons, unstable)
 
 
