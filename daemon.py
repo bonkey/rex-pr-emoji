@@ -174,12 +174,17 @@ def log(message):
 
 
 
+def is_number(value):
+    """True for a Lua number as JSON carries it; a boolean is not one."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def read_config(values):
     """(interval, icons) from the settings table, defaults for anything it does
     not set or sets to something unreadable."""
     interval, unstable, icons = DEFAULT_INTERVAL, DEFAULT_UNSTABLE, DEFAULT_ICON_SET
     found = values.get("refreshIntervalSeconds")
-    if isinstance(found, (int, float)) and not isinstance(found, bool):
+    if is_number(found):
         interval = int(found)
         if interval < MIN_INTERVAL:
             log(
@@ -206,7 +211,7 @@ def read_signoff(values):
     if isinstance(found, str) and found.strip():
         command = os.path.expanduser(found.strip())
     found = values.get("signoffTimeoutSeconds")
-    if isinstance(found, (int, float)) and not isinstance(found, bool) and found > 0:
+    if is_number(found) and found > 0:
         timeout = int(found)
     return command, timeout
 
