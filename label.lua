@@ -24,6 +24,18 @@
 -- reads what this file last wrote was renamed by hand: the old glyphs are
 -- stripped from its front, what remains becomes the base, and from then on
 -- the base is the person's, not a writer's.
+--
+-- Every write to a session's file holds the session lock, the directory
+-- <session id>.json.lock beside it, from before it reads the file and the
+-- label until its new file is in place. A writer takes the lock with mkdir
+-- (no -p), which fails while another holds it; then writes "<epoch seconds>
+-- <token>" to owner inside it, the token unique to this writer. It stages its
+-- new file under a name unique to it, renames it over the old one, and
+-- releases by removing owner and then the directory. A writer that finds the
+-- lock held retries for about two seconds; a lock whose owner is more than 30
+-- seconds old, or still names none at the end of the wait, was left by a
+-- writer that died and is broken. A writer of any field of the file, such as
+-- purpose, takes the same lock. A label Rex refuses leaves the file as it was.
 
 local M = {}
 
@@ -97,9 +109,15 @@ local function load(path)
   return record
 end
 
-local function save(path, record)
-  rex.exec({ "mkdir", "-p", state_dir() })
-  local temporary = path .. ".tmp"
+-- A name no other writer picks: it stages this writer's save and marks the
+-- lock as this writer's.
+local function writer_token()
+  return string.format("%d-%d-%d", os.time(), math.floor(os.clock() * 1000000),
+    math.random(1, 1000000000))
+end
+
+local function save(path, record, token)
+  local temporary = path .. "." .. token .. ".tmp"
   local file, err = io.open(temporary, "w")
   if not file then
     return nil, err
@@ -108,9 +126,91 @@ local function save(path, record)
   file:close()
   local ok, rename_err = os.rename(temporary, path)
   if not ok then
+    os.remove(temporary)
     return nil, rename_err
   end
   return true
+end
+
+-- The session lock, as the header describes it.
+local LOCK_TRIES = 20
+local LOCK_PAUSE = "0.1"
+local LOCK_STALE_SECONDS = 30
+
+local function read_owner(lock)
+  local file = io.open(lock .. "/owner", "r")
+  if not file then
+    return nil
+  end
+  local owner = file:read("*a")
+  file:close()
+  return owner
+end
+
+local function succeeded(argv)
+  local result = rex.exec(argv)
+  return type(result) == "table" and result.ok == true
+end
+
+local function owner_is_stale(owner, waited_out)
+  if owner == nil then
+    return waited_out
+  end
+  local since = tonumber(owner:match("^(%d+) "))
+  return since == nil or os.time() - since > LOCK_STALE_SECONDS
+end
+
+local function remove_lock(lock)
+  os.remove(lock .. "/owner")
+  os.remove(lock)
+end
+
+-- Breaks the lock only while it still carries the owner judged stale.
+local function break_lock(lock, owner)
+  if read_owner(lock) == owner then
+    remove_lock(lock)
+  end
+end
+
+local function take(lock, token)
+  if not succeeded({ "mkdir", lock }) then
+    return false
+  end
+  local file = io.open(lock .. "/owner", "w")
+  if file then
+    file:write(os.time() .. " " .. token)
+    file:close()
+  end
+  return true
+end
+
+-- Waits a bounded while for the lock. A lock whose owner is older than
+-- LOCK_STALE_SECONDS, or that still names no owner once the wait is over,
+-- was left by a writer that died, and is broken.
+local function acquire(lock, token)
+  for try = 1, LOCK_TRIES do
+    if take(lock, token) then
+      return true
+    end
+    local owner = read_owner(lock)
+    if owner_is_stale(owner, try == LOCK_TRIES) then
+      break_lock(lock, owner)
+      if take(lock, token) then
+        return true
+      end
+    end
+    if try < LOCK_TRIES then
+      rex.exec({ "sleep", LOCK_PAUSE })
+    end
+  end
+  return false
+end
+
+local function release(lock, token)
+  local owner = read_owner(lock)
+  if owner == nil or owner:match(" (.*)$") == token then
+    remove_lock(lock)
+  end
 end
 
 local function current_label(session_id)
@@ -121,22 +221,8 @@ local function current_label(session_id)
   return view.label
 end
 
--- Set one slot and give Rex the label that follows. Returns
--- { label = <the label Rex shows>, changed = <whether Rex was asked> }, or
--- nil and a message.
-function M.update(session_id, slot, value)
-  if type(session_id) ~= "string" or session_id == "" or session_id:find("/", 1, true)
-    or session_id:sub(1, 1) == "." then
-    return nil, "label: no usable session id"
-  end
-  if not SLOTS[slot] then
-    return nil, "label: unknown slot " .. tostring(slot)
-  end
-  if value ~= nil and type(value) ~= "string" then
-    value = tostring(value)
-  end
-
-  local path = path_for(session_id)
+-- The update itself, run with the session lock held.
+local function update_locked(session_id, slot, value, path, token)
   local record, load_err = load(path)
   if not record then
     return nil, "label: " .. load_err
@@ -168,7 +254,6 @@ function M.update(session_id, slot, value)
   if changed then
     local _, err = rex.session.set_label({ session_id = session_id, label = wanted })
     if err then
-      save(path, record)
       return nil, "label: set_label " .. session_id .. ": " .. tostring(err)
     end
     record.written = current_label(session_id) or wanted
@@ -176,11 +261,41 @@ function M.update(session_id, slot, value)
     record.written = shown
   end
 
-  local ok, save_err = save(path, record)
+  local ok, save_err = save(path, record, token)
   if not ok then
     return nil, "label: " .. tostring(save_err)
   end
   return { label = record.written, changed = changed }
+end
+
+-- Set one slot and give Rex the label that follows. Returns
+-- { label = <the label Rex shows>, changed = <whether Rex was asked> }, or
+-- nil and a message. A label Rex refuses leaves the file as it was.
+function M.update(session_id, slot, value)
+  if type(session_id) ~= "string" or session_id == "" or session_id:find("/", 1, true)
+    or session_id:sub(1, 1) == "." then
+    return nil, "label: no usable session id"
+  end
+  if not SLOTS[slot] then
+    return nil, "label: unknown slot " .. tostring(slot)
+  end
+  if value ~= nil and type(value) ~= "string" then
+    value = tostring(value)
+  end
+
+  local path = path_for(session_id)
+  local lock = path .. ".lock"
+  local token = writer_token()
+  rex.exec({ "mkdir", "-p", state_dir() })
+  if not acquire(lock, token) then
+    return nil, "label: " .. session_id .. " is locked by another writer"
+  end
+  local ran, result, err = pcall(update_locked, session_id, slot, value, path, token)
+  release(lock, token)
+  if not ran then
+    error(result, 0)
+  end
+  return result, err
 end
 
 -- Run as a script, `rex do label.lua` hands the arguments over in rex.args.

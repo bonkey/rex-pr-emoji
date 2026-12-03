@@ -2237,6 +2237,134 @@ class SharedLabel(LuaFile):
         self.assertEqual(outcome["error"], "label: set_label session:a: session busy")
         self.assertEqual(self.record("session:a")["written"], "app")
 
+    def test_a_label_rex_refuses_leaves_the_record_as_it_was(self):
+        self.given_record("session:a", {"base": "app", "pr": "❌", "written": "❌ app"})
+        self.run_lua(
+            "module",
+            LABEL_LUA,
+            {
+                "labels": {"session:a": "❌ app"},
+                "update": ["session:a", "pr", "✅"],
+                "set_label_error": "session busy",
+            },
+        )
+        self.assertEqual(
+            self.record("session:a"), {"base": "app", "pr": "❌", "written": "❌ app"}
+        )
+
+    def test_a_rename_after_a_refused_label_strips_the_committed_glyph(self):
+        self.given_record("session:a", {"base": "app", "pr": "❌", "written": "❌ app"})
+        self.run_lua(
+            "module",
+            LABEL_LUA,
+            {
+                "labels": {"session:a": "❌ app"},
+                "update": ["session:a", "pr", "✅"],
+                "set_label_error": "session busy",
+            },
+        )
+        retried = self.update("❌ new", "session:a", "pr", "✅")
+        cleared = self.update("✅ new", "session:a", "pr", "")
+        self.assertEqual(
+            (retried["labels"], cleared["labels"]),
+            ({"session:a": "✅ new"}, {"session:a": "new"}),
+        )
+
+    def test_interleaved_stack_and_pr_updates_keep_both_slots(self):
+        self.given_record("session:a", {"base": "app", "written": "app"})
+        outcome = self.run_lua(
+            "module",
+            LABEL_LUA,
+            {
+                "labels": {"session:a": "app"},
+                "updates": [["session:a", "pr", "✅"], ["session:a", "stack", "🍎"]],
+            },
+        )
+        self.assertEqual(outcome["labels"], {"session:a": "🍎✅ app"})
+        self.assertEqual(
+            self.record("session:a"),
+            {"base": "app", "stack": "🍎", "pr": "✅", "written": "🍎✅ app"},
+        )
+
+    def test_interleaved_updates_leave_no_staging_file_or_lock_behind(self):
+        self.given_record("session:a", {"base": "app", "written": "app"})
+        self.run_lua(
+            "module",
+            LABEL_LUA,
+            {
+                "labels": {"session:a": "app"},
+                "updates": [["session:a", "pr", "✅"], ["session:a", "stack", "🍎"]],
+            },
+        )
+        self.assertEqual(os.listdir(self.labels), ["session:a.json"])
+
+    def test_the_lock_is_released_on_every_way_out(self):
+        cases = [
+            ("updated", {"labels": {"session:a": "app"}, "update": ["session:a", "pr", "✅"]}),
+            (
+                "refused",
+                {
+                    "labels": {"session:a": "app"},
+                    "update": ["session:a", "pr", "✅"],
+                    "set_label_error": "session busy",
+                },
+            ),
+            ("no session", {"labels": {}, "update": ["session:a", "pr", "✅"]}),
+        ]
+        for name, scenario in cases:
+            with self.subTest(name):
+                self.run_lua("module", LABEL_LUA, scenario)
+                self.assertFalse(os.path.exists(os.path.join(self.labels, "session:a.json.lock")))
+
+    def test_the_lock_is_released_when_the_record_is_unreadable(self):
+        os.makedirs(self.labels)
+        with open(os.path.join(self.labels, "session:a.json"), "w", encoding="utf-8") as handle:
+            handle.write("not json")
+        outcome = self.update("app", "session:a", "pr", "✅")
+        self.assertTrue(outcome["error"].startswith("label: unreadable "))
+        self.assertFalse(os.path.exists(os.path.join(self.labels, "session:a.json.lock")))
+
+    def given_lock(self, session_id, owner):
+        lock = os.path.join(self.labels, session_id + ".json.lock")
+        os.makedirs(lock)
+        if owner is not None:
+            with open(os.path.join(lock, "owner"), "w", encoding="utf-8") as handle:
+                handle.write(owner)
+
+    def test_a_lock_a_dead_writer_left_is_broken(self):
+        cases = [
+            ("owner older than the stale age", "1000 dead-writer"),
+            ("no owner after the wait", None),
+        ]
+        for name, owner in cases:
+            with self.subTest(name):
+                self.given_record("session:a", {"base": "app", "written": "app"})
+                self.given_lock("session:a", owner)
+                outcome = self.run_lua(
+                    "module",
+                    LABEL_LUA,
+                    {
+                        "now": 2000,
+                        "labels": {"session:a": "app"},
+                        "update": ["session:a", "pr", "✅"],
+                    },
+                )
+                self.assertEqual(outcome["result"], {"label": "✅ app", "changed": True})
+                self.assertFalse(os.path.exists(os.path.join(self.labels, "session:a.json.lock")))
+
+    def test_a_lock_a_live_writer_holds_is_an_error_after_a_bounded_wait(self):
+        self.given_record("session:a", {"base": "app", "written": "app"})
+        self.given_lock("session:a", "1990 live-writer")
+        outcome = self.run_lua(
+            "module",
+            LABEL_LUA,
+            {"now": 2000, "labels": {"session:a": "app"}, "update": ["session:a", "pr", "✅"]},
+        )
+        self.assertEqual(
+            (outcome["error"], outcome["calls"], self.record("session:a")),
+            ("label: session:a is locked by another writer", [], {"base": "app", "written": "app"}),
+        )
+
     def test_rex_do_hands_the_update_over_in_rex_args(self):
         outcome = self.run_lua(
             "script",
