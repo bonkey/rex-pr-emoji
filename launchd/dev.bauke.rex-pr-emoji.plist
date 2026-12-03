@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The polling job. The @NAME@ placeholders are filled in at install time;
+  README.md has the command that renders this file into ~/Library/LaunchAgents.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.bauke.rex-pr-emoji</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@PYTHON@</string>
+		<string>@REPO@/daemon.py</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>@PATH@</string>
+		<key>REX_BIN</key>
+		<string>@REX_BIN@</string>
+		<key>PYTHONUNBUFFERED</key>
+		<string>1</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>60</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardOutPath</key>
+	<string>@HOME@/.local/state/rex/rex-pr-emoji/daemon.log</string>
+	<key>StandardErrorPath</key>
+	<string>@HOME@/.local/state/rex/rex-pr-emoji/daemon.log</string>
+</dict>
+</plist>
