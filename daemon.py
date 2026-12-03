@@ -925,17 +925,6 @@ def resolve(pairs, icons=DEFAULT_ICONS, signoff=None):
     return verdicts, states_of(prs, verdicts)
 
 
-def git_branch(path):
-    rc, out, _ = run(["git", "-C", path, "branch", "--show-current"], GIT_TIMEOUT)
-    return out.strip() if rc == 0 else ""
-
-
-def github_slug(path):
-    """owner/name for a github.com origin, empty for anything else."""
-    rc, out, _ = run(["git", "-C", path, "remote", "get-url", "origin"], GIT_TIMEOUT)
-    return slug_from_url(out.strip()) if rc == 0 else ""
-
-
 def slug_from_url(url):
     """owner/name for a github.com remote URL, empty for anything else."""
     for prefix in ("git@github.com:", "ssh://git@github.com/", "https://github.com/"):
@@ -948,7 +937,6 @@ def slug_from_url(url):
         url = url[: -len(".git")]
     parts = url.rstrip("/").split("/")
     return "/".join(parts) if len(parts) == 2 and all(parts) else ""
-
 
 
 UNAVAILABLE = (None, None)
