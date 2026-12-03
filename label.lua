@@ -132,10 +132,7 @@ local function save(path, record, token)
   return true
 end
 
--- The session lock: a directory <session id>.json.lock beside the record,
--- made with mkdir, which fails when it exists, so one writer at a time holds
--- it. The holder writes "<os.time()> <token>" to owner inside it straight
--- after, and removes owner and then the directory when it is done.
+-- The session lock, as the header describes it.
 local LOCK_TRIES = 20
 local LOCK_PAUSE = "0.1"
 local LOCK_STALE_SECONDS = 30
@@ -150,7 +147,7 @@ local function read_owner(lock)
   return owner
 end
 
-local function made(argv)
+local function succeeded(argv)
   local result = rex.exec(argv)
   return type(result) == "table" and result.ok == true
 end
@@ -163,17 +160,20 @@ local function owner_is_stale(owner, waited_out)
   return since == nil or os.time() - since > LOCK_STALE_SECONDS
 end
 
--- Breaks the lock only while it still carries the owner judged stale.
-local function break_lock(lock, owner)
-  if read_owner(lock) ~= owner then
-    return
-  end
+local function remove_lock(lock)
   os.remove(lock .. "/owner")
   os.remove(lock)
 end
 
+-- Breaks the lock only while it still carries the owner judged stale.
+local function break_lock(lock, owner)
+  if read_owner(lock) == owner then
+    remove_lock(lock)
+  end
+end
+
 local function take(lock, token)
-  if not made({ "mkdir", lock }) then
+  if not succeeded({ "mkdir", lock }) then
     return false
   end
   local file = io.open(lock .. "/owner", "w")
@@ -208,11 +208,9 @@ end
 
 local function release(lock, token)
   local owner = read_owner(lock)
-  if owner ~= nil and owner:match(" (.*)$") ~= token then
-    return
+  if owner == nil or owner:match(" (.*)$") == token then
+    remove_lock(lock)
   end
-  os.remove(lock .. "/owner")
-  os.remove(lock)
 end
 
 local function current_label(session_id)
