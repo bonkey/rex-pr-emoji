@@ -2405,14 +2405,21 @@ class SharedLabel(LuaFile):
 
 
 class ConfigLoader(LuaFile):
-    """load_config.lua: config.lua as Rex's Lua reads it."""
+    """load_config.lua: config.lua as a host Lua 5.2+ reads it."""
+
+    lua51 = False
+
+    def load_path(self, path):
+        return self.run_lua(
+            "script", LOAD_CONFIG_LUA, {"args": {"path": path}, "lua51": self.lua51}
+        )
 
     def load(self, text):
         path = os.path.join(self.home, "config.lua")
         if text is not None:
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(text)
-        return self.run_lua("script", LOAD_CONFIG_LUA, {"args": {"path": path}})
+        return self.load_path(path)
 
     def test_the_table_reaches_the_daemon(self):
         outcome = self.load(
@@ -2433,20 +2440,37 @@ class ConfigLoader(LuaFile):
         self.assertEqual(self.load(None)["result"], [])
 
     def test_a_config_has_nothing_to_call(self):
-        outcome = self.load('return { icons = os.getenv("HOME") }\n')
-        self.assertIn("os", outcome["error"])
+        cases = [
+            ("os", 'return { icons = os.getenv("HOME") }\n'),
+            ("os", "os.exit(3)\nreturn {}\n"),
+            ("print", 'print("hello")\nreturn {}\n'),
+        ]
+        for name, text in cases:
+            with self.subTest(text):
+                self.assertIn(name, self.load(text)["error"])
+
+    def test_a_binary_chunk_is_refused(self):
+        outcome = self.load("\x1bLua return {}\n")
+        self.assertIn("is a binary chunk, not a settings table", outcome["error"])
 
     def test_the_sample_config_loads_to_the_defaults(self):
-        outcome = self.run_lua(
-            "script",
-            LOAD_CONFIG_LUA,
-            {"args": {"path": os.path.join(HERE, "config.example.lua")}},
-        )
+        outcome = self.load_path(os.path.join(HERE, "config.example.lua"))
         settings = daemon.Settings(outcome["result"])
         self.assertEqual(
             (settings.interval, settings.icons, settings.signoff),
             (120, daemon.DEFAULT_ICONS, ("", 20)),
         )
+
+
+class ConfigLoaderOnLua51(ConfigLoader):
+    """load_config.lua: config.lua as Rex's Lua 5.1 reads it, where load takes
+    only a reader function."""
+
+    lua51 = True
+
+    def test_icons_and_interval_reach_the_daemon(self):
+        outcome = self.load('return { icons = "emoji", refreshIntervalSeconds = 90 }\n')
+        self.assertEqual(outcome["result"], {"icons": "emoji", "refreshIntervalSeconds": 90})
 
 
 if __name__ == "__main__":
