@@ -7,6 +7,7 @@
 #                                             "windows": [{"window_id", "focused_block_id", ...}]}
 #   rex block call -s <id> -b <block> pwd    {"pwd": "file://host/path"}, or {} when the
 #                                            shell has never reported a directory
+#   rex session move <id> --index <n>        moves the session to one-based position n
 #
 # Every call is bounded by a timeout and never starts a Rex server of its own
 # (`--autostart=false`): while Rex is down every call fails, and the daemon
@@ -135,6 +136,11 @@ def list_sessions():
             raise RexUnavailable("rex session ls: unreadable session record")
         sessions.append({"id": row["session_id"], "label": row["label"]})
     return sessions
+
+
+def move_session(session_id, index):
+    """Move the session to the one-based `index` of Rex's session list."""
+    rex("session", "move", session_id, "--index", str(index))
 
 
 def focused_block(session_id):

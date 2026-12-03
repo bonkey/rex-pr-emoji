@@ -18,12 +18,30 @@ title other plugins write, and a session you renamed by hand keeps your name.
 Requires macOS, Rex 0.1.0-preview.21 or newer, Python 3.9 or newer (standard library only),
 git and an authenticated `gh`. No build step.
 
+On the machine running the Rex server:
+
+    git clone https://github.com/bonkey/rex-pr-emoji ~/.config/rex/plugins/rex-pr-emoji
+
+Add these lines to `~/.config/rex/init.lua`:
+
+    package.path = os.getenv("HOME") .. "/.config/rex/plugins/?/init.lua;" .. package.path
+    require("rex-pr-emoji").setup({})
+
+and run `rex config reload`. Two palette actions, **Sort sessions by pull request state**
+(`rex-pr-emoji.sort`) and **Sort sessions by name** (`rex-pr-emoji.sort-name`),
+[sort the sessions](#sorting-sessions). Bind them like any other action:
+
+    rex.bind("alt+cmd+shift+s", "rex-pr-emoji.sort")
+    rex.bind("alt+cmd+shift+o", "rex-pr-emoji.sort-name")
+
+Each action starts `python3 daemon.py --sort` or `--sort-name` detached, so `python3` has to
+be on the Rex server's `PATH`.
+
 The polling job runs under launchd, which starts it at login and restarts it if it dies. Render
 the plist with the absolute paths launchd needs — launchd gives a job a bare `PATH`, so the
 Rex CLI, Python, git and `gh` are all named outright — and bootstrap it:
 
-    git clone https://github.com/bonkey/rex-pr-emoji ~/src/rex-pr-emoji
-    cd ~/src/rex-pr-emoji
+    cd ~/.config/rex/plugins/rex-pr-emoji
 
     rex_bin="$(command -v rex || echo "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")"
     job_path="$(dirname "$(command -v gh)"):$(dirname "$(command -v git)"):/usr/bin:/bin"
@@ -317,6 +335,41 @@ the slot. The daemon always passes `--args`, so an empty value or one that reads
 keeps its type. The file is meant to be copied byte-for-byte into every repository that
 writes a slot.
 
+## Sorting sessions
+
+`rex-pr-emoji.sort` puts Rex's sessions in the order of the state they show: what needs your
+hand first, then what waits on somebody else, then what has no pull request to speak of, then
+what is finished. Inside one state the name decides.
+
+| First | ✅ 🆗 ⚠️ ❌ 🟠 🪃 💬 🛑 | merge it, fix it, answer it, find out why |
+|---|---|---|
+| then | 👀 🟡 🚂 | a reviewer's, CI's or the queue's turn |
+| then | 📝 ❔ | not up for merging yet |
+| last | 🟣 🚪 | done |
+
+A session that shows nothing — no branch, a remote that is not GitHub, the trunk with no pull
+request or a closed one, or a branch GitHub has yet to answer for — goes after all of those.
+`rex-pr-emoji.sort-name` orders the same list by name alone.
+
+The name is the [shared label](#the-shared-label)'s base, case folded, so the glyphs in front
+of it decide nothing. A session renamed by hand since `label.lua` last wrote it goes by the
+label it shows, without the old glyphs where they still lead it; a session `label.lua` never
+wrote goes by its label as shown. Two sessions the key cannot tell apart keep the order they
+have, and only the sessions outside the longest run already in order are moved, one
+`rex session move <id> --index <n>` each, so a list already in order is not touched.
+
+    before                after
+    🟡 TASK-153           ✅ TASK-143
+    🟣 TASK-155           ❌ TASK-132
+    ✅ TASK-143           🟡 TASK-153
+    ❌ TASK-132           🟣 TASK-155
+
+Both sorts read `states.json`, which every cycle rewrites with the state of each session by
+name — the glyph in the label cannot be read back, since 🆗 borrows ⚠️ or ✅ under `unstable`
+and each icon set draws every state differently. They ask GitHub nothing and change no label,
+so a sort orders by what the labels show; run `python3 daemon.py --once` first when that is
+older than you like. A move Rex refuses stops the sort there.
+
 ## How it polls
 
 One long-lived loop. Each cycle:
@@ -371,10 +424,17 @@ label could not be published keeps the state it last published.
       signoffTimeoutSeconds = 20,    -- what the hook gets before it is given up on
     }
 
-The file runs in an empty environment: it is settings, not a script. Explicit setup options
-in `~/.local/state/rex/rex-pr-emoji/setup-options.json`, a JSON object with the same keys,
-override it. Both are read again every cycle, so a change takes effect at the next one. A
-`config.lua` that cannot be loaded keeps the settings the job already runs with.
+The file runs in an empty environment: it is settings, not a script. `setup` takes the same
+five keys, and an option set there wins over `config.lua`, which wins over the defaults:
+
+    require("rex-pr-emoji").setup({ icons = "emoji", refreshIntervalSeconds = 300 })
+
+`setup` writes the options it is given to `~/.local/state/rex/rex-pr-emoji/setup-options.json`,
+a JSON object replaced whole through a rename, and refuses a key it does not know. `setup({})`
+writes an empty object, which clears the overrides an earlier `setup` left and hands every
+setting back to `config.lua` and the defaults. Both files are read again every cycle, so a
+change takes effect at the next one after `rex config reload`. A `config.lua` that cannot be
+loaded keeps the settings the job already runs with.
 `$XDG_CONFIG_HOME` and `$XDG_STATE_HOME` move both directories where they are set.
 
 ## Development
@@ -382,6 +442,8 @@ override it. Both are read again every cycle, so a change takes effect at the ne
     python3 daemon.py --once                                            # one cycle against the running Rex
     printf 'main\nfeature/x\n' | python3 daemon.py --query owner/name    # branch<TAB>glyph, no Rex needed
     printf 'o/r\tmain\no2/r2\tfix\n' | python3 daemon.py --resolve      # several repositories at once
+    python3 daemon.py --sort                                            # by state, then name
+    python3 daemon.py --sort-name                                       # by name
 
 `--query` and `--resolve` run the configured sign-off command too, so a new one can be tried
 without a session. The command inherits the daemon's environment, which is how the static
@@ -390,20 +452,21 @@ example is pointed at one state after another once `signoffCommand` names it:
     STATE=open python3 daemon.py --once     # examples/pr-signoff-static answers "open"
 
 The tests need no Rex, no network and no GitHub account. Rex and `gh` are stub executables
-answering from recorded GitHub responses under `fixtures/`; `label.lua` and
-`load_config.lua` run under a host Lua with the Rex API mocked by `fixtures/lua/rex_host.lua`.
+answering from recorded GitHub responses under `fixtures/`; the Rex stub keeps its session
+list in a file, so the moves a sort makes show in the next `rex session ls`. `label.lua`,
+`load_config.lua` and `init.lua` run under a host Lua with the Rex API mocked by
+`fixtures/lua/rex_host.lua`, whose `rex.exec.start` runs the sort an action starts to the end.
 The headless test dependencies are Python 3.9+, git, a Lua 5.3 or newer interpreter on
 `PATH` (`brew install lua`, or `LUA=/path/to/lua`) and, for the plist check, macOS's `plutil`:
 
     python3 -m unittest discover
     plutil -lint launchd/dev.bauke.rex-pr-emoji.plist
 
-Without a Lua interpreter the label and config-loader tests are skipped, not failed.
+Without a Lua interpreter the label, config-loader and action tests are skipped, not failed.
 
 ## Non-goals
 
-Titles, review counts, opening PRs. Sorting sessions by state, palette actions and the root
-`init.lua` belong to the follow-on; the stack icon, the generated title and the purpose keep
+Titles, review counts, opening PRs. The stack icon, the generated title and the purpose keep
 their own writers in their own repositories.
 
 ## License
