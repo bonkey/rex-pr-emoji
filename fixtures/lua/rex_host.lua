@@ -6,7 +6,9 @@
 -- The scenario names the session labels Rex shows ("labels"), an error for
 -- set_label to answer with ("set_label_error"), the script's arguments
 -- ("args"), the clock os.time reads ("now") and, in module mode, the
--- arguments of update ("update").
+-- arguments of update ("update"). With "lua51" set, a host Lua 5.2+ takes on
+-- the Lua 5.1 that Rex runs: load takes only a reader function, and
+-- loadstring and setfenv exist.
 --
 -- In module mode "updates" instead lists several updates to run interleaved,
 -- each in its own coroutine: one runs until it reads a session view or sleeps,
@@ -32,6 +34,31 @@ local mode, path, scenario_path = arg[1], arg[2], arg[3]
 local handle = assert(io.open(scenario_path, "r"))
 local scenario = json.decode(handle:read("*a"))
 handle:close()
+
+-- Lua 5.1 compile functions on a host Lua 5.2+; a host Lua 5.1 or LuaJIT
+-- already has them.
+if scenario.lua51 and setfenv == nil then
+  local host_load = load
+  load = function(reader, name)
+    if type(reader) ~= "function" then
+      error("bad argument #1 to 'load' (function expected, got " .. type(reader) .. ")", 2)
+    end
+    return host_load(reader, name)
+  end
+  loadstring = function(text, name)
+    return host_load(text, name)
+  end
+  setfenv = function(chunk, env)
+    local index = 1
+    while debug.getupvalue(chunk, index) ~= nil do
+      if debug.getupvalue(chunk, index) == "_ENV" then
+        debug.setupvalue(chunk, index, env)
+      end
+      index = index + 1
+    end
+    return chunk
+  end
+end
 
 local labels = scenario.labels or {}
 local calls = {}

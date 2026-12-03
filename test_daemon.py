@@ -1462,6 +1462,20 @@ class Config(unittest.TestCase):
         )
         self.assertEqual((settings.interval, settings.icons), (120, daemon.DEFAULT_ICONS))
 
+    def test_an_icons_value_that_is_not_a_name_keeps_the_default_set(self):
+        # A list or table cannot name an icon set, and must not stop the other
+        # settings from applying.
+        cases = [
+            ("list", {"icons": [], "refreshIntervalSeconds": 90}),
+            ("table", {"icons": {}, "refreshIntervalSeconds": 90}),
+        ]
+        for name, values in cases:
+            with self.subTest(name):
+                settings = daemon.Settings(values)
+                self.assertEqual(
+                    (settings.interval, settings.icons), (90, daemon.DEFAULT_ICONS)
+                )
+
     def test_every_unstable_value(self):
         # The setting resolves into the table, so nothing downstream has to
         # know that UNSTABLE is configurable.
@@ -1933,6 +1947,13 @@ class SettingsLoading(RexWorld):
             ],
         )
 
+    def test_setup_options_with_an_icons_list_still_apply_the_interval(self):
+        self.given_setup_options({"icons": [], "refreshIntervalSeconds": 90})
+
+        settings = daemon.load_settings(None)
+
+        self.assertEqual((settings.interval, settings.icons), (90, daemon.DEFAULT_ICONS))
+
     def test_a_config_rex_cannot_load_keeps_the_current_settings(self):
         with open(daemon.CONFIG, "w", encoding="utf-8") as handle:
             handle.write("return {\n")
@@ -2384,14 +2405,21 @@ class SharedLabel(LuaFile):
 
 
 class ConfigLoader(LuaFile):
-    """load_config.lua: config.lua as Rex's Lua reads it."""
+    """load_config.lua: config.lua as a host Lua 5.2+ reads it."""
+
+    lua51 = False
+
+    def load_path(self, path):
+        return self.run_lua(
+            "script", LOAD_CONFIG_LUA, {"args": {"path": path}, "lua51": self.lua51}
+        )
 
     def load(self, text):
         path = os.path.join(self.home, "config.lua")
         if text is not None:
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(text)
-        return self.run_lua("script", LOAD_CONFIG_LUA, {"args": {"path": path}})
+        return self.load_path(path)
 
     def test_the_table_reaches_the_daemon(self):
         outcome = self.load(
@@ -2412,20 +2440,37 @@ class ConfigLoader(LuaFile):
         self.assertEqual(self.load(None)["result"], [])
 
     def test_a_config_has_nothing_to_call(self):
-        outcome = self.load('return { icons = os.getenv("HOME") }\n')
-        self.assertIn("os", outcome["error"])
+        cases = [
+            ("os", 'return { icons = os.getenv("HOME") }\n'),
+            ("os", "os.exit(3)\nreturn {}\n"),
+            ("print", 'print("hello")\nreturn {}\n'),
+        ]
+        for name, text in cases:
+            with self.subTest(text):
+                self.assertIn(name, self.load(text)["error"])
+
+    def test_a_binary_chunk_is_refused(self):
+        outcome = self.load("\x1bLua return {}\n")
+        self.assertIn("is a binary chunk, not a settings table", outcome["error"])
 
     def test_the_sample_config_loads_to_the_defaults(self):
-        outcome = self.run_lua(
-            "script",
-            LOAD_CONFIG_LUA,
-            {"args": {"path": os.path.join(HERE, "config.example.lua")}},
-        )
+        outcome = self.load_path(os.path.join(HERE, "config.example.lua"))
         settings = daemon.Settings(outcome["result"])
         self.assertEqual(
             (settings.interval, settings.icons, settings.signoff),
             (120, daemon.DEFAULT_ICONS, ("", 20)),
         )
+
+
+class ConfigLoaderOnLua51(ConfigLoader):
+    """load_config.lua: config.lua as Rex's Lua 5.1 reads it, where load takes
+    only a reader function."""
+
+    lua51 = True
+
+    def test_icons_and_interval_reach_the_daemon(self):
+        outcome = self.load('return { icons = "emoji", refreshIntervalSeconds = 90 }\n')
+        self.assertEqual(outcome["result"], {"icons": "emoji", "refreshIntervalSeconds": 90})
 
 
 if __name__ == "__main__":
