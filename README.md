@@ -325,7 +325,27 @@ hand: the old glyphs are stripped from its front — only when they lead it, fol
 space — what remains becomes the base, and `renamed` turns true. From then on a writer of
 the base (the generated title) is ignored, so the name you chose stays. Rex is asked to
 change the label only when the composed text differs from what it shows, and `written`
-records what Rex then reports. Every other field in the file survives the write.
+records what Rex then reports. Every other field in the file survives the write. A label Rex
+refuses leaves the file as it was, so the next write strips a rename against the glyphs Rex
+really showed.
+
+One writer at a time: every write holds the session lock, the directory
+`~/.local/state/rex/labels/<session-id>.json.lock`, from before it reads the file and the
+label until the new file is in place. Two writers that overlap therefore neither drop each
+other's slot nor take each other's label for a rename. Anything that writes the file — a
+direct writer of `purpose` included — follows the same protocol:
+
+1. Take the lock with `mkdir <session-id>.json.lock` (no `-p`); it fails while another writer
+   holds it. Then write `<epoch seconds> <token>` to `owner` inside it, with a token unique
+   to this writer.
+2. Read the file, write the new one to a staging name unique to this writer beside it, and
+   rename it over `<session-id>.json`.
+3. Release: remove `owner`, then the directory — only while `owner` still names your token.
+
+A writer that finds the lock held retries for about two seconds and then fails with
+`label: <session-id> is locked by another writer`. A lock whose `owner` is more than 30
+seconds old, or that names no owner by the end of that wait, was left by a writer that died,
+and is broken.
 
     rex do label.lua session=<session-id> slot=pr value=<glyph>
     rex do label.lua --args '{"session":"<session-id>","slot":"pr","value":""}'

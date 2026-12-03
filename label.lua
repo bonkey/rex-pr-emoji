@@ -24,6 +24,18 @@
 -- reads what this file last wrote was renamed by hand: the old glyphs are
 -- stripped from its front, what remains becomes the base, and from then on
 -- the base is the person's, not a writer's.
+--
+-- Every write to a session's file holds the session lock, the directory
+-- <session id>.json.lock beside it, from before it reads the file and the
+-- label until its new file is in place. A writer takes the lock with mkdir
+-- (no -p), which fails while another holds it; then writes "<epoch seconds>
+-- <token>" to owner inside it, the token unique to this writer. It stages its
+-- new file under a name unique to it, renames it over the old one, and
+-- releases by removing owner and then the directory. A writer that finds the
+-- lock held retries for about two seconds; a lock whose owner is more than 30
+-- seconds old, or still names none at the end of the wait, was left by a
+-- writer that died and is broken. A writer of any field of the file, such as
+-- purpose, takes the same lock. A label Rex refuses leaves the file as it was.
 
 local M = {}
 
