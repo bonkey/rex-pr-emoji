@@ -1,0 +1,35 @@
+-- Copy to ~/.config/rex/rex-pr-emoji/config.lua. Every setting is optional.
+return {
+  -- Seconds between GitHub polls. Floor: 60. Default: 120.
+  refreshIntervalSeconds = 120,
+
+  -- What a PR with only non-required checks failing (GitHub mergeStateStatus UNSTABLE) shows:
+  --   "ok" -> 🆗 (default)   "pass" -> ✅   "warn" -> ⚠️
+  unstable = "ok",
+
+  -- Which glyphs the label uses:
+  --   "nerd"  -> Octicons from a Nerd Font (default), one cell each
+  --   "emoji" -> the emoji the README names, two cells each
+  -- A Nerd Font has to be the terminal's font for "nerd" to render.
+  icons = "nerd",
+
+  -- A command that reports a review happening outside GitHub, as one more glyph
+  -- behind the pull request state. Without it no label grows one and nothing runs.
+  --
+  -- It is run once a cycle with no shell. Every open, undrafted pull request
+  -- arrives on its stdin as
+  --   owner/name<TAB>branch<TAB>number<TAB>reviewDecision<TAB>mergeStateStatus<TAB>unsatisfied
+  -- where `unsatisfied` names the required checks that have yet to pass, as
+  -- `name=RESULT` joined by ";", and it answers the ones it knows about, as
+  --   owner/name<TAB>branch<TAB>not_required|missing|open|done
+  --
+  --   not_required -> ➖  nothing to sign off
+  --   missing      -> 📭  a sign-off is wanted and nobody asked for one
+  --   open         -> 🎫  asked for, not finished
+  --   done         -> 🏁  finished
+  --
+  -- A label it leaves out keeps the glyph it has. A command that fails or times
+  -- out costs its own glyph and nothing else. See examples/ for two of them.
+  signoffCommand = "",           -- for example "~/bin/pr-signoff"
+  signoffTimeoutSeconds = 20,
+}
