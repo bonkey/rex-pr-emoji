@@ -10,6 +10,8 @@
 #   python3 daemon.py --once               one cycle, then exit (manual refresh, development)
 #   python3 daemon.py --query owner/name   branches on stdin, "branch<TAB>emoji" on stdout
 #   python3 daemon.py --resolve            "owner/name<TAB>branch" on stdin, "…<TAB>emoji" out
+#   python3 daemon.py --sort               order the sessions by state, then name
+#   python3 daemon.py --sort-name          order the sessions by name
 #
 # Rex going away is ordinary: the server restarts, the app updates. A cycle
 # that cannot reach Rex changes nothing and the next one tries again, inside
@@ -41,6 +43,10 @@ CONFIG = os.path.join(
 )
 SETUP_OPTIONS = os.path.join(STATE, "setup-options.json")
 STATES = os.path.join(STATE, "states.json")
+# The shared label files label.lua keeps, one per session.
+LABELS = base_dir("XDG_STATE_HOME", "~/.local/state", "rex", "labels")
+# The label slots that put a glyph in front of the base, in label.lua's order.
+LABEL_GLYPH_SLOTS = ("stack", "pr")
 
 DEFAULT_INTERVAL = 120
 MIN_INTERVAL = 60
@@ -125,7 +131,7 @@ SIGNOFF_STATES = frozenset(
 # the name rather than the glyph. A sign-off is not a blocker and is left out.
 STATE_NAMES = {name: name for name in EMOJI if not name.startswith(SIGNOFF_PREFIX)}
 
-# The order `--sort` puts a worktree group in: what a hand of yours is needed
+# The order `--sort` puts the sessions in: what a hand of yours is needed
 # for first, then what waits on somebody else, then what has no pull request
 # to speak of, then what is finished. A state the file does not record — a
 # row nobody has answered for yet, or one with nothing to say — goes last.
@@ -1078,7 +1084,7 @@ def print_verdicts(pairs, icons, with_slug, signoff=None):
 
 
 def load_states():
-    """{workspace_id: state name} as the last cycle wrote it; empty without one."""
+    """{session_id: state name} as the last cycle wrote it; empty without one."""
     try:
         with open(STATES, "r", encoding="utf-8") as handle:
             document = json.load(handle)
@@ -1111,12 +1117,164 @@ def save_states(states):
 
 
 
+# ------------------------------------------------------------------- the sort
+
+
+def load_label_record(session_id):
+    """The session's shared label file as label.lua keeps it; None for a
+    session that has none, or one that cannot be read."""
+    if not session_id or "/" in session_id or session_id.startswith("."):
+        return None
+    try:
+        with open(os.path.join(LABELS, session_id + ".json"), encoding="utf-8") as handle:
+            record = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def label_prefix(record):
+    """The glyphs label.lua composes in front of the base, adjoined."""
+    return "".join(
+        glyph
+        for glyph in (record.get(slot) for slot in LABEL_GLYPH_SLOTS)
+        if isinstance(glyph, str) and glyph
+    )
+
+
+def strip_prefix(label, prefix):
+    """The label without the glyphs it was composed with, the way label.lua
+    reads a rename: only a leading prefix followed by its space counts."""
+    if not prefix:
+        return label
+    if label.startswith(prefix + " "):
+        return label[len(prefix) + 1 :]
+    return "" if label == prefix else label
+
+
+def base_name(label, record):
+    """What a session is called without its glyphs, as label.lua would read it.
+
+    A label that still reads what label.lua last `written` is named by its
+    base. One that does not was renamed by hand: its old prefix comes off its
+    front where it still leads it. A session label.lua never wrote is named by
+    the label it shows.
+    """
+    base = record.get("base") if record else None
+    if not isinstance(base, str):
+        return label
+    written = record.get("written")
+    if not isinstance(written, str) or label == written:
+        return base
+    return strip_prefix(label, label_prefix(record))
+
+
+def session_names(sessions):
+    """{session_id: case-folded base name} for every session."""
+    return {
+        session["id"]: base_name(
+            session["label"], load_label_record(session["id"])
+        ).casefold()
+        for session in sessions
+    }
+
+
+def by_state(states, names):
+    """The key for `--sort`: the state's rank in SORT_ORDER first, one past the
+    end for a state the file does not know, then the name inside a state."""
+    return lambda session_id: (
+        SORT_RANK.get(states.get(session_id, ""), len(SORT_ORDER)),
+        names[session_id],
+    )
+
+
+def by_name(names):
+    """The key for `--sort-name`."""
+    return names.__getitem__
+
+
+def increasing_run(order, wanted):
+    """The largest set of sessions already in the relative order `wanted` asks
+    for: the longest increasing subsequence of their wanted positions. These
+    stay where they are; only the rest need a move."""
+    position = {session_id: at for at, session_id in enumerate(wanted)}
+    ranks = [position[session_id] for session_id in order]
+    length = [1] * len(ranks)
+    before = [None] * len(ranks)
+    for at in range(len(ranks)):
+        for earlier in range(at):
+            if ranks[earlier] < ranks[at] and length[earlier] + 1 > length[at]:
+                length[at], before[at] = length[earlier] + 1, earlier
+    kept = set()
+    at = max(range(len(ranks)), key=length.__getitem__) if ranks else None
+    while at is not None:
+        kept.add(order[at])
+        at = before[at]
+    return kept
+
+
+def move_plan(order, wanted):
+    """[(session_id, one-based index)]: the `rex session move` calls that turn
+    `order` into `wanted`, in the order they have to be sent.
+
+    Only a session outside the longest run already in order moves, so a list
+    that is already ordered moves nothing. Each one lands right behind the
+    session `wanted` puts before it, or first, and the index is where that is
+    once every earlier move has been made.
+    """
+    kept = increasing_run(order, wanted)
+    current = list(order)
+    plan = []
+    for at, session_id in enumerate(wanted):
+        if session_id in kept:
+            continue
+        current.remove(session_id)
+        index = current.index(wanted[at - 1]) + 1 if at else 0
+        current.insert(index, session_id)
+        plan.append((session_id, index + 1))
+    return plan
+
+
+def sort_sessions(what):
+    """Order Rex's sessions by state (`what` = "state") or by name. Reads the
+    states file and Rex's session list; changes no label and asks no GitHub.
+    False when Rex cannot list the sessions or refuses a move."""
+    try:
+        sessions = rex_session.list_sessions()
+    except RexUnavailable as exc:
+        log("sort by %s: %s" % (what, exc))
+        return False
+    order = [session["id"] for session in sessions]
+    names = session_names(sessions)
+    key = by_state(load_states(), names) if what == "state" else by_name(names)
+    plan = move_plan(order, sorted(order, key=key))
+    if not plan:
+        log("sort by %s: already in order" % what)
+        return True
+    for number, (session_id, index) in enumerate(plan, start=1):
+        try:
+            rex_session.move_session(session_id, index)
+        except RexUnavailable as exc:
+            log(
+                "sort by %s: stopped after %d of %d moves: %s"
+                % (what, number - 1, len(plan), exc)
+            )
+            return False
+    log("sort by %s: %d moves" % (what, len(plan)))
+    return True
+
+
 def main(argv):
     try:
         os.makedirs(STATE, exist_ok=True)
     except OSError:
         pass
     command = argv[0] if argv else ""
+
+    if command in ("--sort", "--sort-name"):
+        # The sort reads the last cycle's states file and Rex's own list;
+        # it needs no gh and makes no request to GitHub.
+        return 0 if sort_sessions("state" if command == "--sort" else "name") else 1
 
     if not shutil.which("gh"):
         log("gh is required; not starting")

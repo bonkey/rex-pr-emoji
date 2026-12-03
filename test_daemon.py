@@ -1541,9 +1541,12 @@ STATIC_SIGNOFF = os.path.join(HERE, "examples", "pr-signoff-static")
 
 # A stand-in for `rex`: logs every argv, then answers from the scenario file
 # the test wrote — the session list, each session's view, each block's pwd,
-# which label updates fail and what config.lua returns. "down" makes every
-# call fail, the way a CLI with no server to talk to does. It names this
-# interpreter outright, so it runs whatever PATH a test sets.
+# which label updates fail and what config.lua returns. `session move`
+# reorders the session list in the scenario file, so the next `session ls`
+# answers with the order the moves left; a session in "move_rejects" is
+# refused. "down" makes every call fail, the way a CLI with no server to talk
+# to does. It names this interpreter outright, so it runs whatever PATH a test
+# sets.
 REX_STUB = (
     "#!"
     + sys.executable
@@ -1582,6 +1585,17 @@ if argv[:1] == ["do"] and argv[1].endswith("/label.lua"):
     answer(None if session in scenario.get("label_fails", []) else {})
 if argv[:1] == ["do"] and argv[1].endswith("/load_config.lua"):
     answer(scenario.get("config"))
+if argv[:2] == ["session", "move"] and argv[3:4] == ["--index"]:
+    sessions = scenario.get("sessions", [])
+    moved = [row for row in sessions if row["session_id"] == argv[2]]
+    index = int(argv[4])
+    if not moved or argv[2] in scenario.get("move_rejects", []) or not 1 <= index <= len(sessions):
+        answer(None)
+    rest = [row for row in sessions if row["session_id"] != argv[2]]
+    scenario["sessions"] = rest[: index - 1] + moved + rest[index - 1 :]
+    with open(os.environ["REX_SCENARIO"], "w", encoding="utf-8") as handle:
+        json.dump(scenario, handle)
+    answer({})
 sys.exit(2)
 """
 )
